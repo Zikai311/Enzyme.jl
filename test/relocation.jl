@@ -247,7 +247,7 @@ end
     else
         pkg_src = """
         module EnzymeInlineABIAOT
-        using Enzyme
+        using Enzyme, LinearAlgebra
 
         const SCALE = Ref(2.5)
 
@@ -276,8 +276,26 @@ end
         d_harmonic(x::Float64) = Enzyme.autodiff(set_abi(Forward, InlineABI), harmonic, Duplicated(x, 1.0))[1]
         d_scaled(x::Float64) = Enzyme.autodiff(set_abi(Reverse, InlineABI), _outer_scale, Active(x))[1][1]
 
+        # A `ccall` into a library (BLAS), whose address differs in each process.
+        blas_fn(x::Vector{Float64}) = dot(x, x)
+        function grad_blas!(g::Vector{Float64}, x::Vector{Float64})
+            fill!(g, 0.0)
+            Enzyme.autodiff(set_abi(Reverse, InlineABI), blas_fn, Active, Duplicated(x, g))
+            return g
+        end
+
+        # A call Julia cannot resolve statically: the rule for it passes Julia values (the
+        # runtime function, `Val`s, type tags) that have no name in the module.
+        const TABLE = Any[2.0, 3.0f0]
+        @noinline unstable(x, i) = x * TABLE[i]
+        unstable_sum(x) = (unstable(x, 1)::Float64) + (unstable(x, 2)::Float64)
+        d_unstable(x::Float64) = Enzyme.autodiff(set_abi(Reverse, InlineABI), unstable_sum, Active(x))[1][1]
+
         # Force compilation during precompilation so the package image carries the `InlineThunk`.
-        const AT_BUILD = (grad_alloc!(zeros(2), [1.0, 2.0]), d_harmonic(3.0), d_scaled(2.0))
+        const AT_BUILD = (
+            grad_alloc!(zeros(2), [1.0, 2.0]), d_harmonic(3.0), d_scaled(2.0),
+            grad_blas!(zeros(2), [1.0, 2.0]), d_unstable(1.0),
+        )
         end
         """
         build_relevant(arg::AbstractString) = !(
@@ -288,49 +306,46 @@ end
         exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
         push!(exec, "--pkgimages=yes")
         mktempdir() do load_path
-            try
-                write(joinpath(load_path, "EnzymeInlineABIAOT.jl"), pkg_src)
-                code = """
-                using Enzyme, EnzymeInlineABIAOT
-                g = EnzymeInlineABIAOT.grad_alloc!(zeros(3), [1.0, 2.0, 3.0])
-                dh = EnzymeInlineABIAOT.d_harmonic(3.0)
-                ds = EnzymeInlineABIAOT.d_scaled(4.0)
-                caught = try
-                    EnzymeInlineABIAOT.d_harmonic(Inf)
-                    false
-                catch e
-                    e isa DomainError
-                end
-                print(g[1], " ", g[2], " ", g[3], " ", dh, " ", ds, " ", caught)
-                """
-                # First process builds the package image; second loads and runs it in a fresh process.
-                expected_alloc = [2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (1.0, 2.0, 3.0)]
-                expected_dh = (cos(3.0) * 3.0 - sin(3.0)) / 3.0^2
-                for _ in 1:2
-                    out = IOBuffer()
-                    err = IOBuffer()
-                    cmd = addenv(
-                        `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`,
-                        "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
-                    )
-                    ok = success(pipeline(cmd; stdout = out, stderr = err))
-                    ok || println(stderr, "InlineABI pkgimage child failed:\n", String(take!(err)))
-                    @test ok
-                    if ok
-                        fields = split(String(take!(out)))
-                        @test length(fields) == 6
-                        if length(fields) == 6
-                            @test parse.(Float64, fields[1:3]) ≈ expected_alloc
-                            @test parse(Float64, fields[4]) ≈ expected_dh
-                            @test parse(Float64, fields[5]) ≈ 20.0
-                            @test fields[6] == "true"
-                        end
+            write(joinpath(load_path, "EnzymeInlineABIAOT.jl"), pkg_src)
+            code = """
+            using Enzyme, EnzymeInlineABIAOT
+            g = EnzymeInlineABIAOT.grad_alloc!(zeros(3), [1.0, 2.0, 3.0])
+            dh = EnzymeInlineABIAOT.d_harmonic(3.0)
+            ds = EnzymeInlineABIAOT.d_scaled(4.0)
+            caught = try
+                EnzymeInlineABIAOT.d_harmonic(Inf)
+                false
+            catch e
+                e isa DomainError
+            end
+            gb = EnzymeInlineABIAOT.grad_blas!(zeros(3), [1.0, 2.0, 3.0])
+            du = EnzymeInlineABIAOT.d_unstable(2.0)
+            print(g[1], " ", g[2], " ", g[3], " ", dh, " ", ds, " ", caught, " ", gb[1], " ", gb[2], " ", gb[3], " ", du)
+            """
+            # First process builds the package image; second loads and runs it in a fresh process.
+            expected_alloc = [2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (1.0, 2.0, 3.0)]
+            expected_dh = (cos(3.0) * 3.0 - sin(3.0)) / 3.0^2
+            for _ in 1:2
+                out = IOBuffer()
+                err = IOBuffer()
+                cmd = addenv(
+                    `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`,
+                    "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
+                )
+                ok = success(pipeline(cmd; stdout = out, stderr = err))
+                ok || println(stderr, "InlineABI pkgimage child failed:\n", String(take!(err)))
+                @test ok
+                if ok
+                    fields = split(String(take!(out)))
+                    @test length(fields) == 10
+                    if length(fields) == 10
+                        @test parse.(Float64, fields[1:3]) ≈ expected_alloc
+                        @test parse(Float64, fields[4]) ≈ expected_dh
+                        @test parse(Float64, fields[5]) ≈ 20.0
+                        @test fields[6] == "true"
+                        @test parse.(Float64, fields[7:9]) ≈ [2.0, 4.0, 6.0]
+                        @test parse(Float64, fields[10]) ≈ 5.0
                     end
-                end
-            finally
-                try
-                    rm(load_path; recursive = true, force = true)
-                catch
                 end
             end
         end
