@@ -823,9 +823,11 @@ differentiate too: it must be statically typed enough for the verifier to resolv
 Known upstream limitations:
 
 - The `__init__` of two packages that Enzyme loads — Pkg's REPL extension (Pkg is loaded via
-  LazyArtifacts, REPL via GPUCompiler) and GPUCompiler itself — do not yet pass the trim
-  verifier. Until they are fixed upstream, replace them in your program the way
-  `juliac-trim-stdlib.jl` replaces `Pkg.__init__`:
+  LazyArtifacts, REPL via GPUCompiler; tracked in
+  [JuliaC.jl#230](https://github.com/JuliaLang/JuliaC.jl/pull/230)) and GPUCompiler itself
+  (tracked in [GPUCompiler.jl#1199](https://github.com/JuliaGPU/GPUCompiler.jl/pull/1199)) —
+  do not yet pass the trim verifier in released versions. Until those fixes are released,
+  replace them in your program the way `juliac-trim-stdlib.jl` replaces `Pkg.__init__`:
 
   ```julia
   using Enzyme
@@ -841,8 +843,8 @@ Known upstream limitations:
   ```
 
 - On Linux, a derivative that calls the C math library (e.g., the derivative of `sin` calls
-  `cos`) needs `-lm` on the link line, which Julia 1.12's `juliac.jl` does not pass by
-  default: set `JULIA_CC="cc -Wl,--no-as-needed -lm"`.
+  `cos`) needs `-lm` on the link line. `JuliaC.jl` passes `-Wl,--as-needed -lm` automatically,
+  but Julia 1.12's bundled `juliac.jl` does not: set `JULIA_CC="cc -Wl,--no-as-needed -lm"`.
 
 - `autodiff_deferred` and code paths that compile on demand (GPU kernels, nested
   differentiation through `deferred_codegen`, dynamic runtime AD) need a JIT and are not
