@@ -3530,9 +3530,72 @@ end
 # lazily on first compilation (`ensure_compiler_init!`) rather than in `__init__`.
 # `__init__` methods are roots of a trimmed AOT image (`juliac --trim`), so keeping them out
 # of the compiler keeps the compiler (and its `@cfunction` callbacks) out of the image and
-# avoids paying compiler setup cost on `using Enzyme`.
+# out of the trim verifier.
+
+"""
+    with_depot_path(f)
+
+Call `f()` with `DEPOT_PATH` populated. The `juliac` build script empties `DEPOT_PATH`
+before compiling the image so build-machine depots are not serialized, and Enzyme's
+generated functions expand after that; `Enzyme_jll` locates its libraries through depot
+artifacts. Temporarily restore the depots with `Base.init_depot_path` for `f`.
+"""
+function with_depot_path(f::F) where {F}
+    isempty(DEPOT_PATH) || return f()
+    Base.init_depot_path()
+    try
+        return f()
+    finally
+        empty!(DEPOT_PATH)
+    end
+end
+
+"""
+    run_deferred_inits!()
+
+When generating a system image (`--output-o --output-incremental=no`, including `juliac`),
+Julia defers package `__init__` functions to the startup of the generated image. Initialize
+what the compiler needs during image compilation: `Enzyme_jll` (restoring its `lib*_path`
+preferences so its own `__init__` re-resolves artifacts on the target machine, and clearing
+`LIBPATH_list`/`LIBPATH` so build-machine directories are not duplicated) and LLVM.jl's
+library caches and error handlers (`LLVM.jl` >= 10.5 already initializes its own libraries
+lazily via `ensure_libraries`).
+"""
+function run_deferred_inits!()
+    generating_sysimage() || return nothing
+    with_depot_path() do
+        if isdefined(Enzyme_jll, :__init__)
+            prev_paths = Tuple{Symbol, Any}[]
+            for lib in (:libEnzyme, :libEnzymeBCLoad)
+                path = Symbol(lib, :_path)
+                isdefined(Enzyme_jll, path) && push!(prev_paths, (path, getglobal(Enzyme_jll, path)))
+            end
+            Enzyme_jll.__init__()
+            for (path, prev) in prev_paths
+                setglobal!(Enzyme_jll, path, prev)
+            end
+            if isdefined(Enzyme_jll, :LIBPATH_list)
+                empty!(getglobal(Enzyme_jll, :LIBPATH_list)::Vector{String})
+            end
+            if isdefined(Enzyme_jll, :LIBPATH)
+                (getglobal(Enzyme_jll, :LIBPATH)::Ref{String})[] = ""
+            end
+        end
+    end
+    if isdefined(LLVM, :init_library_caches!)
+        LLVM.init_library_caches!()
+    end
+    if isdefined(LLVM, :ensure_libraries)
+        LLVM.ensure_libraries()
+    end
+    if isdefined(LLVM, :_install_handlers)
+        LLVM._install_handlers()
+    end
+    return nothing
+end
 
 @noinline function init_compiler!()
+    run_deferred_inits!()
     API.ensure_init!()
     JIT.init!()
     FFI.init!()
@@ -9063,6 +9126,25 @@ shadow-return ABI in `create_abi_wrapper` and `enzyme_call` asserts.
     end
 end
 
+"""
+    aot_abi(ABI) -> Type{<:ABI}
+
+The ABI a thunk requested with `ABI` is compiled under in this process.
+
+`FFIABI` calls the derivative through the address the JIT gave it, which is baked into the
+code of the caller. When generating a system image (`--output-o --output-incremental=no`,
+including `juliac` with or without `--trim`), that address is dead in the resulting binary.
+`InlineABI` links the derivative into the caller's `Base.llvmcall` IR instead, so the AOT
+compiler emits it alongside the caller; it stands in for `FFIABI` during system image
+generation. Other ABIs are kept as requested.
+"""
+@inline function aot_abi(@nospecialize(ABI::Type))
+    if ABI <: FFIABI && generating_sysimage()
+        return InlineABI
+    end
+    return ABI
+end
+
 @inline function thunkbase(
         mi::Core.MethodInstance,
         World::Union{UInt, Nothing},
@@ -9082,6 +9164,7 @@ end
         activity_deps::Union{Nothing, Base.IdSet{Any}} = nothing
     )
     ensure_compiler_init!()
+    ABI = aot_abi(ABI)
     target = Compiler.EnzymeTarget()
     params = Compiler.EnzymeCompilerParams(
         Tuple{FA, TT.parameters...},
