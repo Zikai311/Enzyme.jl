@@ -306,12 +306,14 @@ inlines it where it is called, which is the problem that [`use_gcstack_arg!`](@r
 
 @static if isdefined(Base, :generating_output)
     import Base: generating_output
-    generating_sysimage()::Bool = Base.generating_output(false)
 else
     # Julia 1.10 has no `Base.generating_output`.
     generating_output()::Bool = @ccall(jl_generating_output()::Cint) != 0
-    generating_sysimage()::Bool = generating_output() && Base.JLOptions().incremental == 0
 end
+
+# Whether this process generates a system image (which includes `juliac`) and not a package
+# image.
+generating_sysimage()::Bool = generating_output() && Base.JLOptions().incremental == 0
 
 # Whether Julia's GC lowering (`getPGCstack` in `llvm-pass-helpers.cpp`) takes the pgcstack
 # of a function from an argument with the `"gcstack"` attribute. Before 1.13 it only looks

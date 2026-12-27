@@ -815,7 +815,7 @@ every derivative while `juliac` builds the program and links it into the code th
 system image; the latter calls the derivative through an address of the build process, which
 is invalid in the output binary). Any Julia values referenced by the differentiated code are
 passed through `Base.llvmcall` so Julia's AOT compiler serializes and relocates them into the
-image. The trimmed binary therefore does not link against `libEnzyme` or `libLLVMExtra` or call them
+image, and calls into libraries (such as BLAS) are resolved where the program runs. The trimmed binary therefore does not link against `libEnzyme` or `libLLVMExtra` or call them
 at runtime.
 Everything that `--trim` requires of the Julia code it compiles, it requires of the code you
 differentiate too: it must be statically typed enough for the verifier to resolve every call.

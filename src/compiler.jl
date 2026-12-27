@@ -3636,24 +3636,6 @@ end
 # out of the trim verifier.
 
 """
-    with_depot_path(f)
-
-Call `f()` with `DEPOT_PATH` populated. The `juliac` build script empties `DEPOT_PATH`
-before compiling the image so build-machine depots are not serialized, and Enzyme's
-generated functions expand after that; `Enzyme_jll` locates its libraries through depot
-artifacts. Temporarily restore the depots with `Base.init_depot_path` for `f`.
-"""
-function with_depot_path(f::F) where {F}
-    isempty(DEPOT_PATH) || return f()
-    Base.init_depot_path()
-    try
-        return f()
-    finally
-        empty!(DEPOT_PATH)
-    end
-end
-
-"""
     run_deferred_inits!()
 
 When generating a system image (`--output-o --output-incremental=no`, including `juliac`),
@@ -3666,7 +3648,12 @@ lazily via `ensure_libraries`).
 """
 function run_deferred_inits!()
     generating_sysimage() || return nothing
-    with_depot_path() do
+    # The `juliac` build script empties `DEPOT_PATH` before it compiles the image, so that
+    # the depots of the build machine are not serialized, and `Enzyme_jll` locates its
+    # libraries through depot artifacts: restore the depots while it initializes.
+    restore_depots = isempty(DEPOT_PATH)
+    restore_depots && Base.init_depot_path()
+    try
         if isdefined(Enzyme_jll, :__init__)
             prev_paths = Tuple{Symbol, Any}[]
             for lib in (:libEnzyme, :libEnzymeBCLoad)
@@ -3684,6 +3671,8 @@ function run_deferred_inits!()
                 (getglobal(Enzyme_jll, :LIBPATH)::Ref{String})[] = ""
             end
         end
+    finally
+        restore_depots && empty!(DEPOT_PATH)
     end
     if isdefined(LLVM, :init_library_caches!)
         LLVM.init_library_caches!()

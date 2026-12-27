@@ -43,7 +43,7 @@ end
 const CAN_RUN = VERSION >= v"1.12" && isfile(JULIAC) && !Sys.iswindows() && c_compiler() !== nothing
 
 const APP = """
-using Enzyme
+using Enzyme, LinearAlgebra
 
 # Not yet `--trim`-clean upstream: the `__init__` of Pkg's REPL extension (loaded because
 # LazyArtifacts depends on Pkg and GPUCompiler on REPL), and that of GPUCompiler, which asks
@@ -88,6 +88,14 @@ function grad_alloc!(g::Vector{Float64}, x::Vector{Float64})
     return nothing
 end
 
+# Reverse mode through a `ccall` into a library (BLAS), resolved where the program runs.
+blas_fn(x::Vector{Float64}) = dot(x, x)
+function grad_blas!(g::Vector{Float64}, x::Vector{Float64})
+    fill!(g, 0.0)
+    Enzyme.autodiff(Reverse, blas_fn, Active, Duplicated(x, g))
+    return nothing
+end
+
 # Reverse mode of a scalar, returned as a value.
 d_cubic(x::Float64) = Enzyme.autodiff(Reverse, cubic, Active(x))[1][1]
 
@@ -113,6 +121,10 @@ Base.@ccallable function main()::Cint
     for v in g
         print(Core.stdout, v, " ")
     end
+    grad_blas!(g, x)
+    for v in g
+        print(Core.stdout, v, " ")
+    end
     print(Core.stdout, d_cubic(2.0), " ")
     p, d = split_cubic(2.0)
     print(Core.stdout, p, " ", d, " ")
@@ -133,6 +145,7 @@ end
 const EXPECTED = Float64[
     3 * 1.0^2, 3 * 2.0^2, 3 * 3.0^2,
     (2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (1.0, 2.0, 3.0))...,
+    2 * 1.0, 2 * 2.0, 2 * 3.0,
     3 * 2.0^2,
     2.0^3, 3 * 2.0^2,
     (cos(3.0) * 3.0 - sin(3.0)) / 3.0^2,
