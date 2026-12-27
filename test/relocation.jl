@@ -237,3 +237,102 @@ end
         LLVM.dispose(mod)
     end
 end
+
+# Verify `InlineABI` AOT value relocation (`InlineThunk`) across separate processes in a
+# precompiled package image. Requires Julia 1.11+ (`GPUCompiler.supports_relocatable_ir()`),
+# as Julia 1.10's codegen bakes raw `inttoptr` addresses directly into IR before Enzyme sees it.
+@testset "InlineABI AOT value relocation in a package image" begin
+    if !(Enzyme.Compiler.HAS_GPUCOMPILER_2 && GPUCompiler.supports_relocatable_ir())
+        @info "InlineABI AOT relocation test skipped (Julia does not emit relocatable IR)" VERSION
+    else
+        pkg_src = """
+        module EnzymeInlineABIAOT
+        using Enzyme
+
+        const SCALE = Ref(2.5)
+
+        function alloc_fn(x::Vector{Float64})
+            y = similar(x)
+            @inbounds for i in eachindex(x)
+                y[i] = sin(x[i]) * x[i]
+            end
+            s = 0.0
+            @inbounds for i in eachindex(y)
+                s += y[i] * y[i]
+            end
+            return s
+        end
+
+        harmonic(x) = sin(x) / x
+        @noinline _inner_scale(x) = SCALE[] * x
+        @noinline _outer_scale(x) = _inner_scale(x) * x
+
+        function grad_alloc!(g::Vector{Float64}, x::Vector{Float64})
+            fill!(g, 0.0)
+            Enzyme.autodiff(set_abi(Reverse, InlineABI), alloc_fn, Active, Duplicated(x, g))
+            return g
+        end
+
+        d_harmonic(x::Float64) = Enzyme.autodiff(set_abi(Forward, InlineABI), harmonic, Duplicated(x, 1.0))[1]
+        d_scaled(x::Float64) = Enzyme.autodiff(set_abi(Reverse, InlineABI), _outer_scale, Active(x))[1][1]
+
+        # Force compilation during precompilation so the package image carries the `InlineThunk`.
+        const AT_BUILD = (grad_alloc!(zeros(2), [1.0, 2.0]), d_harmonic(3.0), d_scaled(2.0))
+        end
+        """
+        build_relevant(arg::AbstractString) = !(
+            startswith(arg, "--check-bounds") || startswith(arg, "--code-coverage") ||
+                startswith(arg, "--track-allocation") || startswith(arg, "--inline") ||
+                startswith(arg, "--pkgimages") || startswith(arg, "--depwarn")
+        )
+        exec = String[arg for arg in Base.julia_cmd().exec if build_relevant(arg)]
+        push!(exec, "--pkgimages=yes")
+        mktempdir() do load_path
+            try
+                write(joinpath(load_path, "EnzymeInlineABIAOT.jl"), pkg_src)
+                code = """
+                using Enzyme, EnzymeInlineABIAOT
+                g = EnzymeInlineABIAOT.grad_alloc!(zeros(3), [1.0, 2.0, 3.0])
+                dh = EnzymeInlineABIAOT.d_harmonic(3.0)
+                ds = EnzymeInlineABIAOT.d_scaled(4.0)
+                caught = try
+                    EnzymeInlineABIAOT.d_harmonic(Inf)
+                    false
+                catch e
+                    e isa DomainError
+                end
+                print(g[1], " ", g[2], " ", g[3], " ", dh, " ", ds, " ", caught)
+                """
+                # First process builds the package image; second loads and runs it in a fresh process.
+                expected_alloc = [2 * x * sin(x) * (sin(x) + x * cos(x)) for x in (1.0, 2.0, 3.0)]
+                expected_dh = (cos(3.0) * 3.0 - sin(3.0)) / 3.0^2
+                for _ in 1:2
+                    out = IOBuffer()
+                    err = IOBuffer()
+                    cmd = addenv(
+                        `$(Cmd(exec)) --project=$(Base.active_project()) --startup-file=no -e $code`,
+                        "JULIA_LOAD_PATH" => join([load_path, "@", "@v#.#", "@stdlib"], Sys.iswindows() ? ";" : ":"),
+                    )
+                    ok = success(pipeline(cmd; stdout = out, stderr = err))
+                    ok || println(stderr, "InlineABI pkgimage child failed:\n", String(take!(err)))
+                    @test ok
+                    if ok
+                        fields = split(String(take!(out)))
+                        @test length(fields) == 6
+                        if length(fields) == 6
+                            @test parse.(Float64, fields[1:3]) ≈ expected_alloc
+                            @test parse(Float64, fields[4]) ≈ expected_dh
+                            @test parse(Float64, fields[5]) ≈ 20.0
+                            @test fields[6] == "true"
+                        end
+                    end
+                end
+            finally
+                try
+                    rm(load_path; recursive = true, force = true)
+                catch
+                end
+            end
+        end
+    end
+end

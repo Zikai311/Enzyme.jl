@@ -682,6 +682,22 @@ include("analyses/activity.jl")
 # User facing interface
 abstract type AbstractThunk{FA, RT, TT, Width} end
 
+"""
+    InlineThunk{Mod, Name, N}
+
+An `InlineABI` thunk together with the `N` Julia values its LLVM module `Mod` references
+through `@enzyme_aot_val_1` .. `@enzyme_aot_val_N` slots. Passing those values into
+`Base.llvmcall` as Julia arguments lets Julia's AOT compiler serialize and relocate them
+into an image instead of baking build-process addresses or relying on the ORC JIT's
+`ejl_*` symbol table.
+"""
+struct InlineThunk{Mod, Name, N}
+    values::NTuple{N, Any}
+end
+
+inline_thunk_params(::Type{InlineThunk{Mod, Name, N}}) where {Mod, Name, N} =
+    (Mod::Symbol, Name::Symbol, N::Int)
+
 struct CombinedAdjointThunk{PT, FA, RT, TT, Width, ReturnPrimal} <: AbstractThunk{FA, RT, TT, Width}
     adjoint::PT
 end
@@ -1397,6 +1413,54 @@ A key has a meaning only in its compilation, and the requesting job links the mo
 than one compilation. The namespace keeps the slots of two compilations apart, as it does for
 the slots of GPUCompiler.
 """
+# Replace every instruction use (directly or through constant expressions) of the global `g`
+# with a load of the word-sized slot global `slot`, cast to `g.value_type`, and erase `g`.
+# Returns `false` if `g` had no instruction uses (and still erases `g`).
+function replace_global_with_slot!(g::LLVM.GlobalVariable, slot::LLVM.GlobalVariable, T_slot::LLVM.LLVMType)::Bool
+    users = Set{LLVM.Instruction}()
+    todo = LLVM.Value[g]
+    while !isempty(todo)
+        v = pop!(todo)
+        for u in v.uses
+            user = u.user
+            if isa(user, LLVM.Instruction)
+                push!(users, user)
+            elseif isa(user, LLVM.ConstantExpr)
+                push!(todo, user)
+            else
+                error(lazy"Enzyme internal error: cannot relocate $(g.name), used by $(string(user))")
+            end
+        end
+    end
+    if isempty(users)
+        replace_uses!(g, LLVM.UndefValue(g.value_type))
+        LLVM.erase!(g)
+        return false
+    end
+
+    @dispose B = IRBuilder() begin
+        for inst in users
+            for (i, op) in enumerate(inst.operands)
+                refers_to(op, g) || continue
+                # A phi needs the value at the end of the incoming block.
+                at = if isa(inst, LLVM.PHIInst)
+                    inst.incoming[i][2].terminator
+                else
+                    inst
+                end
+                position!(B, LLVM.before(at))
+                word = load!(B, T_slot, slot)
+                loaded = addrspacecast!(B, word, g.value_type)
+                inst.operands[i] = rebuild_without!(B, op, g, loaded)
+            end
+        end
+    end
+    # What still uses `g` are constant expressions nothing uses any more.
+    replace_uses!(g, LLVM.UndefValue(g.value_type))
+    LLVM.erase!(g)
+    return true
+end
+
 function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{String, Any}, namespace::String)
     T_slot = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]))
     for g in collect(mod.globals)
@@ -1407,23 +1471,7 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
         found === nothing && continue
         val = something(found)
 
-        # The instructions using `g`, directly or through constant expressions.
-        users = Set{LLVM.Instruction}()
-        todo = LLVM.Value[g]
-        while !isempty(todo)
-            v = pop!(todo)
-            for u in v.uses
-                user = u.user
-                if isa(user, LLVM.Instruction)
-                    push!(users, user)
-                elseif isa(user, LLVM.ConstantExpr)
-                    push!(todo, user)
-                else
-                    error("Enzyme internal error: cannot relocate $name, used by $(string(user))")
-                end
-            end
-        end
-        isempty(users) && continue
+        isempty(g.uses) && continue
 
         slot_name = "ejl_slot_" * GPUCompiler.safe_name(key) * "_" * namespace
         slot = if haskey(mod.globals, slot_name)
@@ -1431,28 +1479,237 @@ function relocate_julia_value_globals!(mod::LLVM.Module, relocs, inserted::Dict{
         else
             GlobalVariable(mod, T_slot, slot_name)
         end
-        GPUCompiler.add_relocation!(relocs, GPUCompiler.SlotSite, slot_name, 0, GPUCompiler.JuliaValueRef(val))
+        if replace_global_with_slot!(g, slot, T_slot)
+            GPUCompiler.add_relocation!(relocs, GPUCompiler.SlotSite, slot_name, 0, GPUCompiler.JuliaValueRef(val))
+        end
+    end
+    return nothing
+end
 
-        @dispose B = IRBuilder() begin
-            for inst in users
-                for (i, op) in enumerate(inst.operands)
-                    refers_to(op, g) || continue
-                    # A phi needs the value at the end of the incoming block.
-                    at = if isa(inst, LLVM.PHIInst)
-                        inst.incoming[i][2].terminator
-                    else
-                        inst
+"""
+    prepare_aot_inline_values!(mod, meta) -> Vector{Any}
+
+Replace every Julia value reference in an `InlineABI` module built for an AOT image
+(`julia.constgv` relocation slots and `ejl_*` globals) with loads from numbered slots
+`@enzyme_aot_val_1` .. `@enzyme_aot_val_N`, and return the referenced Julia values in
+order. `enzyme_call` passes those values into `Base.llvmcall` so Julia's AOT compiler
+serializes and relocates them into the image, leaving no build-process addresses and no
+ORC-JIT-only `ejl_*` symbols in the IR.
+"""
+function prepare_aot_inline_values!(mod::LLVM.Module, meta)::Vector{Any}
+    values = Any[]
+    val_idx = IdDict{Any, Int}()
+    T_slot = LLVM.PointerType(LLVM.StructType(LLVM.LLVMType[]))
+
+    function get_aot_slot!(@nospecialize(val))::LLVM.GlobalVariable
+        idx = get(val_idx, val, 0)
+        if idx == 0
+            push!(values, val)
+            idx = length(values)
+            val_idx[val] = idx
+        end
+        slot_name = "enzyme_aot_val_" * string(idx)
+        return haskey(mod.globals, slot_name) ? mod.globals[slot_name] : LLVM.GlobalVariable(mod, T_slot, slot_name)
+    end
+
+    @static if HAS_GPUCOMPILER_2
+        relocs = meta.relocations::GPUCompiler.Relocations
+        if !isempty(relocs)
+            GPUCompiler.prune_dead_relocations!(mod, relocs)
+            remaining = GPUCompiler.Relocation[]
+            for rec in relocs.records
+                gv = get(mod.globals, rec.name, nothing)
+                gv === nothing && continue
+                if rec.kind === GPUCompiler.SlotSite && rec.target isa GPUCompiler.JuliaValueRef
+                    if isempty(gv.uses)
+                        LLVM.erase!(gv)
+                        continue
                     end
-                    position!(B, LLVM.before(at))
-                    word = load!(B, T_slot, slot)
-                    loaded = addrspacecast!(B, word, g.value_type)
-                    inst.operands[i] = rebuild_without!(B, op, g, loaded)
+                    slot = get_aot_slot!(rec.target.value)
+                    rep = gv.value_type == slot.value_type ? slot : LLVM.const_pointercast(slot, gv.value_type)
+                    replace_uses!(gv, rep)
+                    LLVM.erase!(gv)
+                else
+                    push!(remaining, rec)
+                end
+            end
+            if !isempty(remaining)
+                GPUCompiler.bake_relocations!(mod, GPUCompiler.Relocations(remaining))
+            end
+        end
+    end
+
+    # GPUCompiler 1.x fallback: unresolved `julia.constgv` slots recorded in `value_table.slots`.
+    slots = (meta.value_table::JuliaValueTable).slots
+    for gv in collect(mod.globals)
+        haskey(gv.metadata, "julia.constgv") && LLVM.isdeclaration(gv) || continue
+        entry = get(slots, gv.name, nothing)
+        entry === nothing && continue
+        if isempty(gv.uses)
+            LLVM.erase!(gv)
+            continue
+        end
+        slot = get_aot_slot!(entry[1])
+        rep = gv.value_type == slot.value_type ? slot : LLVM.const_pointercast(slot, gv.value_type)
+        replace_uses!(gv, rep)
+        LLVM.erase!(gv)
+    end
+
+    # `ejl_<key>` globals: well-known Julia globals, Enzyme runtime helpers, and inserted values.
+    inserted = (meta.value_table::JuliaValueTable).inserted
+    for g in collect(mod.globals)
+        name = g.name
+        startswith(name, "ejl_") || continue
+        key = name[(ncodeunits("ejl_") + 1):end]
+        found = ejl_value(key, inserted)
+        found === nothing && continue
+        if isempty(g.uses)
+            LLVM.erase!(g)
+            continue
+        end
+        slot = get_aot_slot!(something(found))
+        replace_global_with_slot!(g, slot, T_slot)
+    end
+
+    return values
+end
+
+function add_global_read_effect!(obj::Union{LLVM.Function, LLVM.CallBase})
+    old = LLVM.MemoryEffects(obj.memory_effects)
+    (old[:other] == :read || old[:other] == :readwrite) && return nothing
+    eff = if LLVM.version() >= v"16"
+        old | LLVM.MemoryEffects(; other = :read)
+    elseif old.access == :none
+        LLVM.MemoryEffects(:read)
+    else
+        LLVM.MemoryEffects(:readwrite)
+    end
+    obj.memory_effects = eff
+    return nothing
+end
+
+"""
+    bind_aot_values!(mod, llvm_f, aot_val_args)
+
+Connect the `@enzyme_aot_val_k` slots produced by [`prepare_aot_inline_values!`](@ref) to
+the trailing `Any` arguments `aot_val_args` passed into `llvm_f` by `Base.llvmcall`.
+
+After inlining into `llvm_f`, slots whose only uses are loads inside `llvm_f` are replaced
+directly with `julia.pointer_from_objref(aot_val_args[k])` and erased. Slots still used by
+non-inlined private helpers (such as cold error-throwing paths) become private globals
+initialized idempotently at the entry of `llvm_f` with unordered atomic stores/loads.
+"""
+function bind_aot_values!(mod::LLVM.Module, llvm_f::LLVM.Function, aot_val_args::Vector{LLVM.Value})
+    isempty(aot_val_args) && return nothing
+    T_jlvalue = LLVM.StructType(LLVM.LLVMType[])
+    T_derived = LLVM.PointerType(T_jlvalue, Derived)
+    entry_inst = first(llvm_f.entry.instructions)
+    insert_after_pgcstack =
+        entry_inst isa LLVM.CallInst &&
+        entry_inst.called_operand isa LLVM.Function &&
+        (entry_inst.called_operand::LLVM.Function).name == "julia.get_pgcstack"
+    relaxed_fns = Set{LLVM.Function}()
+    @dispose B = IRBuilder() begin
+        if insert_after_pgcstack
+            position!(B, LLVM.after(entry_inst))
+        else
+            position!(B, LLVM.before(entry_inst))
+        end
+        for k in 1:length(aot_val_args)
+            val_arg = aot_val_args[k]
+            gv = get(mod.globals, "enzyme_aot_val_" * string(k), nothing)
+            gv === nothing && continue
+            uses = collect(gv.uses)
+            if isempty(uses)
+                LLVM.erase!(gv)
+                continue
+            end
+            ptr11 = addrspacecast!(B, val_arg, T_derived)
+            raw_ptr = emit_pointerfromobjref!(B, ptr11)
+            slot_ty = gv.global_value_type
+            slot_val = raw_ptr.value_type == slot_ty ? raw_ptr : pointercast!(B, raw_ptr, slot_ty)
+            all_local_loads = true
+            for u in uses
+                user = u.user
+                if !(user isa LLVM.LoadInst && user.parent.parent == llvm_f)
+                    all_local_loads = false
+                    break
+                end
+            end
+            if all_local_loads
+                for u in uses
+                    ld = u.user::LLVM.LoadInst
+                    ld_ty = ld.value_type
+                    rep = if ld_ty == val_arg.value_type
+                        val_arg
+                    elseif ld_ty == raw_ptr.value_type
+                        raw_ptr
+                    else
+                        pointercast!(B, raw_ptr, ld_ty)
+                    end
+                    replace_uses!(ld, rep)
+                    LLVM.erase!(ld)
+                end
+                LLVM.erase!(gv)
+            else
+                delete!(gv.metadata, "julia.constgv")
+                gv.constant = false
+                gv.linkage = LLVM.Linkage.Internal
+                gv.initializer = LLVM.null(slot_ty)
+                gv.alignment = sizeof(Ptr{Cvoid})
+                st = store!(B, slot_val, gv)
+                st.alignment = sizeof(Ptr{Cvoid})
+                st.ordering = LLVM.API.LLVMAtomicOrderingUnordered
+                # Walk transitive ConstantExpr uses as well so typed-pointer bitcasts and
+                # direct loads alike drop const-TBAA / invariant.load and relax any
+                # non-inlined callee's memory effects against dead-store elimination.
+                work = LLVM.Value[gv]
+                while !isempty(work)
+                    v = pop!(work)
+                    for u in v.uses
+                        user = u.user
+                        if user isa LLVM.LoadInst
+                            delete!(user.metadata, "tbaa")
+                            delete!(user.metadata, "invariant.load")
+                            user.alignment = sizeof(Ptr{Cvoid})
+                            user.ordering = LLVM.API.LLVMAtomicOrderingUnordered
+                            fn = user.parent.parent
+                            if fn != llvm_f
+                                push!(relaxed_fns, fn)
+                            end
+                        elseif user isa LLVM.ConstantExpr
+                            push!(work, user)
+                        elseif user isa LLVM.Instruction
+                            fn = user.parent.parent
+                            if fn != llvm_f
+                                push!(relaxed_fns, fn)
+                            end
+                        end
+                    end
                 end
             end
         end
-        # What still uses `g` are constant expressions nothing uses any more.
-        replace_uses!(g, LLVM.UndefValue(g.value_type))
-        LLVM.erase!(g)
+    end
+    # Ensure every non-inlined callee that transitively reads a private AOT slot (and any
+    # call site to it) allows reading global memory so LLVM cannot DSE the entry store in
+    # `llvm_f`.
+    work = collect(relaxed_fns)
+    while !isempty(work)
+        fn = pop!(work)
+        add_global_read_effect!(fn)
+        for u in fn.uses
+            usr = u.user
+            if usr isa LLVM.CallBase && LLVM.called_operand(usr) == fn
+                add_global_read_effect!(usr)
+            end
+            if usr isa LLVM.Instruction
+                caller = usr.parent.parent
+                if caller != llvm_f && !(caller in relaxed_fns)
+                    push!(relaxed_fns, caller)
+                    push!(work, caller)
+                end
+            end
+        end
     end
     return nothing
 end
@@ -8262,9 +8519,17 @@ const DumpLLVMCall = Ref(false)
 
         # With `InlineABI` the code of the thunk is linked in below, and Julia inlines it into
         # the caller. That code needs a pgcstack, so take the one of the caller as an argument.
-        inline_abi = isghosttype(PT) || Core.Compiler.isconstType(PT)
+        is_inline_thunk = PT <: InlineThunk
+        inline_abi = is_inline_thunk || isghosttype(PT) || Core.Compiler.isconstType(PT)
+        n_aot_vals = 0
         if inline_abi
             pushfirst!(llvmtys, convert(LLVMType, Ptr{Cvoid}))
+            if is_inline_thunk
+                submod_sym, subname_sym, n_aot_vals = inline_thunk_params(PT)::Tuple{Symbol, Symbol, Int}
+                for _ in 1:n_aot_vals
+                    push!(llvmtys, T_prjlvalue)
+                end
+            end
         else
             pushfirst!(llvmtys, convert(LLVMType, PT))
         end
@@ -8286,9 +8551,17 @@ const DumpLLVMCall = Ref(false)
             position!(builder, LLVM.at_end(entry))
             callparams = collect(LLVM.Value, llvm_f.parameters)
 
+            aot_val_args = LLVM.Value[]
             if inline_abi
                 # The pgcstack, which `use_gcstack_arg!` hands to the code of the thunk.
                 pgcstack = popfirst!(callparams)
+                if n_aot_vals > 0
+                    first_aot = length(callparams) - n_aot_vals + 1
+                    for idx in first_aot:length(callparams)
+                        push!(aot_val_args, callparams[idx])
+                    end
+                    resize!(callparams, first_aot - 1)
+                end
             else
                 lfn = popfirst!(callparams)
             end
@@ -8358,8 +8631,10 @@ const DumpLLVMCall = Ref(false)
                 )
                 lfn = inttoptr!(builder, lfn, LLVM.PointerType(FT))
             else
-                val_inner(::Type{Val{V}}) where {V} = V
-                submod_sym, subname_sym = val_inner(PT)::Tuple{Symbol, Symbol}
+                if !is_inline_thunk
+                    val_inner(::Type{Val{V}}) where {V} = V
+                    submod_sym, subname_sym = val_inner(PT)::Tuple{Symbol, Symbol}
+                end
                 subname_str = String(subname_sym)
                 # TODO, consider optimization
                 # However, julia will optimize after this, so no need
@@ -8408,6 +8683,9 @@ const DumpLLVMCall = Ref(false)
             # Without `InlineABI` this function needs no pgcstack, since the thunk gets its own.
             if inline_abi
                 use_gcstack_arg!(llvm_f, pgcstack)
+                if !isempty(aot_val_args)
+                    bind_aot_values!(mod, llvm_f, aot_val_args)
+                end
             end
 
             Enzyme.Compiler.JIT.prepare!(mod)
@@ -8427,7 +8705,22 @@ const DumpLLVMCall = Ref(false)
     @assert length(types) == length(ccexprs)
 
 
-    if !(isghosttype(PT) || Core.Compiler.isconstType(PT))
+    if PT <: InlineThunk
+        _, _, n_aot_vals = inline_thunk_params(PT)::Tuple{Symbol, Symbol, Int}
+        val_types = DataType[Any for _ in 1:n_aot_vals]
+        val_exprs = Expr[:(Core.getfield(fptr.values, $k)) for k in 1:n_aot_vals]
+        return quote
+            Base.@_inline_meta
+            Base.llvmcall(
+                ($ir, $fn),
+                $combinedReturn,
+                Tuple{Ptr{Cvoid}, $(types...), $(val_types...)},
+                current_pgcstack(),
+                $(ccexprs...),
+                $(val_exprs...),
+            )
+        end
+    elseif !(isghosttype(PT) || Core.Compiler.isconstType(PT))
         return quote
             Base.@_inline_meta
             Base.llvmcall(
@@ -8456,15 +8749,30 @@ end
 # JIT
 ##
 
-function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any})
+function _link(@nospecialize(job::CompilerJob{<:EnzymeTarget}), mod::LLVM.Module, edges::Vector{Any}, adjoint_name::String, @nospecialize(primal_name::Union{String, Nothing}), @nospecialize(TapeType), prepost::String, activity_deps::Vector{Any}, aot_values::Vector{Any} = Any[])
     if job.config.params.ABI <: InlineABI
-        return CompileResult(
-            Val((Symbol(mod), Symbol(adjoint_name))),
-            Val((Symbol(mod), Symbol(primal_name))),
-            TapeType,
-            edges,
-            activity_deps
-        )
+        mod_sym = Symbol(mod)
+        adj_sym = Symbol(adjoint_name)
+        prim_sym = primal_name === nothing ? nothing : Symbol(primal_name)
+        if isempty(aot_values)
+            return CompileResult(
+                Val((mod_sym, adj_sym)),
+                Val((mod_sym, prim_sym)),
+                TapeType,
+                edges,
+                activity_deps
+            )
+        else
+            vals = Tuple(aot_values)
+            n = length(aot_values)
+            return CompileResult(
+                InlineThunk{mod_sym, adj_sym, n}(vals),
+                prim_sym === nothing ? Val((mod_sym, nothing)) : InlineThunk{mod_sym, prim_sym, n}(vals),
+                TapeType,
+                edges,
+                activity_deps
+            )
+        end
     end
 
     # Now invoke the JIT
@@ -8502,7 +8810,7 @@ const DumpPrePostOpt = Ref(false)
 const DumpPostOpt = Ref(false)
 
 # actual compilation
-function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}}
+function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, String, Union{String, Nothing}, Type, String, JuliaValueTable, Vector{Any}, Vector{Any}}
     config = CompilerConfig(job.config; optimize = false)
     job = CompilerJob(job.source, config, job.world)
     mod_any, meta = compile(:llvm, job)
@@ -8522,6 +8830,9 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
     end
 
     run!(ReinsertGCMarkerPass(), mod)
+
+    aot_inline = job.config.params.ABI <: InlineABI && generating_output()
+    aot_values = Any[]
 
     # Run post optimization pipeline
     prepost = if postopt
@@ -8546,8 +8857,13 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         end
         # The bitcode keeps its slots symbolic for a differentiation that imports it, which
         # takes `value_table` along; the code that runs gets the addresses, before it is
-        # optimized.
-        link_julia_values!(mod, meta)
+        # optimized. For AOT `InlineABI` images, relocate Julia values through `Base.llvmcall`
+        # arguments instead of baking build-process addresses or leaving ORC-JIT `ejl_*` symbols.
+        if aot_inline
+            aot_values = prepare_aot_inline_values!(mod, meta)
+        else
+            link_julia_values!(mod, meta)
+        end
         if job.config.params.ABI <: FFIABI || job.config.params.ABI <: NonGenABI
             if DumpPrePostOpt[]
                 API.EnzymeDumpModuleRef(mod.ref)
@@ -8563,7 +8879,11 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         end
         mstr
     else
-        link_julia_values!(mod, meta)
+        if aot_inline
+            aot_values = prepare_aot_inline_values!(mod, meta)
+        else
+            link_julia_values!(mod, meta)
+        end
         ""
     end
     # The module string above keeps the rule declarations symbolic for nested
@@ -8578,6 +8898,7 @@ function _thunk(job, postopt::Bool = true)::Tuple{LLVM.Module, Vector{Any}, Stri
         prepost,
         value_table,
         flatten_activity_deps(meta.activity_deps::Base.IdSet{Any}),
+        aot_values,
     )
 end
 
@@ -8601,8 +8922,8 @@ end
 const autodiff_cache = Dict{Ptr{Cvoid}, CachedThunk}()
 
 function _compile_and_link(@nospecialize(job::CompilerJob))::CompileResult
-    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps = _thunk(job)
-    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps)
+    mod, edges, adjoint_name, primal_name, TapeType, prepost, value_table, activity_deps, aot_values = _thunk(job)
+    obj = _link(job, mod, edges, adjoint_name, primal_name, TapeType, prepost, activity_deps, aot_values)
     # the JIT compiled a copy of the module (or, with the InlineABI, its IR)
     LLVM.dispose(mod)
     if obj.adjoint isa Ptr{Nothing}
